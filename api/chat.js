@@ -33,7 +33,7 @@ const REASONING_EFFORT = {
   "gemini-4-hydrogen": "high"
 };
 
-const MAX_BODY_BYTES = 200000;
+const MAX_BODY_BYTES = 3500000;
 const MAX_OUTPUT_TOKENS = 8192;
 
 // Best-effort per-IP rate limit. Serverless instances do not share memory,
@@ -64,14 +64,31 @@ function jsonResponse(body, status) {
 // Some providers reject histories that end with an assistant turn (the
 // web app includes its empty reply placeholder) or that do not alternate
 // between user and assistant. Clean the history up before forwarding.
+// A turn has usable content when it is a non-empty string, or an array of
+// parts (text and/or an attached photo) with at least one real part.
+function hasContent(m) {
+  if (!m) return false;
+  if (typeof m.content === "string") return m.content.trim() !== "";
+  if (Array.isArray(m.content)) {
+    return m.content.some(
+      (part) =>
+        part &&
+        ((part.type === "text" &&
+          typeof part.text === "string" &&
+          part.text.trim() !== "") ||
+          (part.type === "image_url" &&
+            part.image_url &&
+            typeof part.image_url.url === "string" &&
+            part.image_url.url.indexOf("data:image/") === 0))
+    );
+  }
+  return false;
+}
+
 function sanitizeMessages(messages) {
   const system = messages.filter((m) => m && m.role === "system");
   const turns = messages.filter(
-    (m) =>
-      m &&
-      (m.role === "user" || m.role === "assistant") &&
-      typeof m.content === "string" &&
-      m.content.trim() !== ""
+    (m) => m && (m.role === "user" || m.role === "assistant") && hasContent(m)
   );
   // Drop leading and trailing assistant turns.
   while (turns.length && turns[0].role === "assistant") turns.shift();
@@ -82,7 +99,12 @@ function sanitizeMessages(messages) {
   const merged = [];
   for (const turn of turns) {
     const last = merged[merged.length - 1];
-    if (last && last.role === turn.role) {
+    if (
+      last &&
+      last.role === turn.role &&
+      typeof last.content === "string" &&
+      typeof turn.content === "string"
+    ) {
       last.content += "\n\n" + turn.content;
     } else {
       merged.push({ role: turn.role, content: turn.content });
