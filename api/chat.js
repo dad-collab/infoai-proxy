@@ -51,6 +51,36 @@ function jsonResponse(body, status) {
   });
 }
 
+// Some providers reject histories that end with an assistant turn (the
+// web app includes its empty reply placeholder) or that do not alternate
+// between user and assistant. Clean the history up before forwarding.
+function sanitizeMessages(messages) {
+  const system = messages.filter((m) => m && m.role === "system");
+  const turns = messages.filter(
+    (m) =>
+      m &&
+      (m.role === "user" || m.role === "assistant") &&
+      typeof m.content === "string" &&
+      m.content.trim() !== ""
+  );
+  // Drop leading and trailing assistant turns.
+  while (turns.length && turns[0].role === "assistant") turns.shift();
+  while (turns.length && turns[turns.length - 1].role === "assistant") {
+    turns.pop();
+  }
+  // Merge consecutive turns with the same role so turns alternate.
+  const merged = [];
+  for (const turn of turns) {
+    const last = merged[merged.length - 1];
+    if (last && last.role === turn.role) {
+      last.content += "\n\n" + turn.content;
+    } else {
+      merged.push({ role: turn.role, content: turn.content });
+    }
+  }
+  return system.concat(merged);
+}
+
 function rateLimited(ip) {
   const now = Date.now();
   const bucket = rateBuckets.get(ip) || [];
@@ -118,9 +148,14 @@ export default async function handler(req) {
     return jsonResponse({ error: "Bad request." }, 400);
   }
 
+  const messages = sanitizeMessages(body.messages);
+  if (!messages.some((m) => m.role === "user")) {
+    return jsonResponse({ error: "Bad request." }, 400);
+  }
+
   const payload = {
     model: body.model,
-    messages: body.messages,
+    messages,
     stream: true,
     max_tokens: Math.min(
       typeof body.max_tokens === "number" ? body.max_tokens : MAX_OUTPUT_TOKENS,
