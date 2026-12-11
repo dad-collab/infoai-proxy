@@ -95,6 +95,7 @@ export default async function handler(req) {
 
   const apiKey = process.env.GEMINI_API_KEY;
   if (!apiKey) {
+    console.error("GEMINI_API_KEY environment variable is not set.");
     return jsonResponse({ error: "Service is not configured yet." }, 500);
   }
 
@@ -142,6 +143,24 @@ export default async function handler(req) {
       { error: "Service unavailable. Try again in a moment." },
       502
     );
+  }
+
+  if (!upstream.ok) {
+    // Log the upstream error (status and message only, never the key or
+    // the user's messages) so failures can be diagnosed in Vercel Logs.
+    const detail = await upstream.text();
+    console.error(
+      "Upstream error " + upstream.status + ": " + detail.slice(0, 500)
+    );
+    return new Response(detail, {
+      status: upstream.status,
+      headers: {
+        ...corsHeaders(),
+        "Content-Type":
+          upstream.headers.get("content-type") || "application/json",
+        "Cache-Control": "no-store"
+      }
+    });
   }
 
   // Stream the reply straight back to the browser.
