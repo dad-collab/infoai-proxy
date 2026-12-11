@@ -39,7 +39,10 @@ const MAX_OUTPUT_TOKENS = 8192;
 // Best-effort per-IP rate limit. Serverless instances do not share memory,
 // so this slows down abuse rather than stopping it completely.
 const RATE_LIMIT = 20; // requests per minute per IP
+const DAILY_LIMIT = 400; // requests per day per IP, so one visitor
+// cannot drain the shared free quota for everyone else.
 const rateBuckets = new Map();
+const dailyBuckets = new Map();
 
 function corsHeaders() {
   return {
@@ -113,6 +116,18 @@ function sanitizeMessages(messages) {
   return system.concat(merged);
 }
 
+function dailyLimited(ip) {
+  const day = new Date().toISOString().slice(0, 10);
+  const entry = dailyBuckets.get(ip);
+  if (!entry || entry.day !== day) {
+    dailyBuckets.set(ip, { day, count: 1 });
+    return false;
+  }
+  if (entry.count >= DAILY_LIMIT) return true;
+  entry.count += 1;
+  return false;
+}
+
 function rateLimited(ip) {
   const now = Date.now();
   const bucket = rateBuckets.get(ip) || [];
@@ -154,6 +169,12 @@ export default async function handler(req) {
       429
     );
   }
+  if (dailyLimited(ip)) {
+    return jsonResponse(
+      { error: "Daily limit reached. Please come back tomorrow." },
+      429
+    );
+  }
 
   const apiKey = process.env.GEMINI_API_KEY;
   if (!apiKey) {
@@ -176,7 +197,11 @@ export default async function handler(req) {
   if (!ALLOWED_MODELS.has(body.model)) {
     return jsonResponse({ error: "Model not allowed." }, 400);
   }
-  if (!Array.isArray(body.messages) || body.messages.length === 0) {
+  if (
+    !Array.isArray(body.messages) ||
+    body.messages.length === 0 ||
+    body.messages.length > 80
+  ) {
     return jsonResponse({ error: "Bad request." }, 400);
   }
 
@@ -210,26 +235,28 @@ export default async function handler(req) {
   try {
     upstream = await callUpstream(payload);
 
-    // The free tier allows only a few requests per minute, so a quick
-    // burst can earn a brief 429 even when the day's quota is fine.
-    // Wait a moment and retry once before giving up, so the visitor
-    // almost never sees the slow fallback wait.
-    if (upstream.status === 429 || upstream.status >= 500) {
-      await upstream.text().catch(() => "");
-      await new Promise((resolve) => setTimeout(resolve, 1200));
-      upstream = await callUpstream(payload);
-    }
+    const litePayload = {
+      ...payload,
+      model: "gemini-3.5-flash-lite",
+      reasoning_effort: REASONING_EFFORT["gemini-3.5-flash-lite"]
+    };
 
-    // Free quotas are per model: if this model is still limited, the
-    // lightest tier model usually still has room. Answer with it rather
-    // than failing.
+    // Free quotas are per model. When the chosen model is limited, do
+    // not waste seconds retrying it: the lightest tier model usually
+    // still has room, so answer with it straight away. Speed first.
+    let lastPayload = payload;
     if (upstream.status === 429 && payload.model !== "gemini-3.5-flash-lite") {
       await upstream.text().catch(() => "");
-      upstream = await callUpstream({
-        ...payload,
-        model: "gemini-3.5-flash-lite",
-        reasoning_effort: REASONING_EFFORT["gemini-3.5-flash-lite"]
-      });
+      lastPayload = litePayload;
+      upstream = await callUpstream(litePayload);
+    }
+
+    // A brief limit on the lightest model, or a transient server error,
+    // usually clears in a second: wait once and retry the same call.
+    if (upstream.status === 429 || upstream.status >= 500) {
+      await upstream.text().catch(() => "");
+      await new Promise((resolve) => setTimeout(resolve, 1000));
+      upstream = await callUpstream(lastPayload);
     }
   } catch {
     return jsonResponse(
