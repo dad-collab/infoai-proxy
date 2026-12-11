@@ -1,0 +1,157 @@
+// infoAI proxy — a tiny serverless function that holds the owner's API key
+// on the server, so the key never appears in the public website code.
+//
+// The infoAI web app (https://dad-collab.github.io/my-chatbot/) sends chat
+// requests here. This function adds the secret key from the GEMINI_API_KEY
+// environment variable and forwards the request, streaming the reply back.
+//
+// Deploy: put this file at api/chat.js in a Vercel project and set the
+// GEMINI_API_KEY environment variable in the project settings. Never put
+// the key in this file or in any repo.
+
+export const config = { runtime: "edge" };
+
+const ALLOWED_ORIGIN = "https://dad-collab.github.io";
+const UPSTREAM_URL =
+  "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions";
+
+// Only the four InfoLex 3 tier models may be used through this proxy.
+const ALLOWED_MODELS = new Set([
+  "gemini-3.5-flash-lite",
+  "gemini-3.6-flash",
+  "gemini-3.8-flash",
+  "gemini-4-hydrogen"
+]);
+
+const MAX_BODY_BYTES = 200000;
+const MAX_OUTPUT_TOKENS = 8192;
+
+// Best-effort per-IP rate limit. Serverless instances do not share memory,
+// so this slows down abuse rather than stopping it completely.
+const RATE_LIMIT = 20; // requests per minute per IP
+const rateBuckets = new Map();
+
+function corsHeaders() {
+  return {
+    "Access-Control-Allow-Origin": ALLOWED_ORIGIN,
+    "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
+    "Access-Control-Allow-Headers": "Content-Type",
+    Vary: "Origin"
+  };
+}
+
+function jsonResponse(body, status) {
+  return new Response(JSON.stringify(body), {
+    status,
+    headers: {
+      ...corsHeaders(),
+      "Content-Type": "application/json",
+      "Cache-Control": "no-store"
+    }
+  });
+}
+
+function rateLimited(ip) {
+  const now = Date.now();
+  const bucket = rateBuckets.get(ip) || [];
+  const fresh = bucket.filter((t) => now - t < 60000);
+  if (fresh.length >= RATE_LIMIT) {
+    rateBuckets.set(ip, fresh);
+    return true;
+  }
+  fresh.push(now);
+  rateBuckets.set(ip, fresh);
+  return false;
+}
+
+export default async function handler(req) {
+  if (req.method === "OPTIONS") {
+    return new Response(null, { status: 204, headers: corsHeaders() });
+  }
+
+  // Health check: the web app pings this to show its backend status.
+  if (req.method === "GET") {
+    return jsonResponse({ ok: true }, 200);
+  }
+
+  if (req.method !== "POST") {
+    return jsonResponse({ error: "Method not allowed." }, 405);
+  }
+
+  // Only the infoAI website may spend the owner's quota from a browser.
+  if (req.headers.get("origin") !== ALLOWED_ORIGIN) {
+    return jsonResponse({ error: "Forbidden." }, 403);
+  }
+
+  const ip = (req.headers.get("x-forwarded-for") || "unknown")
+    .split(",")[0]
+    .trim();
+  if (rateLimited(ip)) {
+    return jsonResponse(
+      { error: "Too many requests. Try again in a moment." },
+      429
+    );
+  }
+
+  const apiKey = process.env.GEMINI_API_KEY;
+  if (!apiKey) {
+    return jsonResponse({ error: "Service is not configured yet." }, 500);
+  }
+
+  const raw = await req.text();
+  if (raw.length > MAX_BODY_BYTES) {
+    return jsonResponse({ error: "Message is too long." }, 413);
+  }
+
+  let body;
+  try {
+    body = JSON.parse(raw);
+  } catch {
+    return jsonResponse({ error: "Bad request." }, 400);
+  }
+
+  if (!ALLOWED_MODELS.has(body.model)) {
+    return jsonResponse({ error: "Model not allowed." }, 400);
+  }
+  if (!Array.isArray(body.messages) || body.messages.length === 0) {
+    return jsonResponse({ error: "Bad request." }, 400);
+  }
+
+  const payload = {
+    model: body.model,
+    messages: body.messages,
+    stream: true,
+    max_tokens: Math.min(
+      typeof body.max_tokens === "number" ? body.max_tokens : MAX_OUTPUT_TOKENS,
+      MAX_OUTPUT_TOKENS
+    )
+  };
+
+  let upstream;
+  try {
+    upstream = await fetch(UPSTREAM_URL, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: "Bearer " + apiKey
+      },
+      body: JSON.stringify(payload)
+    });
+  } catch {
+    return jsonResponse(
+      { error: "Service unavailable. Try again in a moment." },
+      502
+    );
+  }
+
+  // Stream the reply straight back to the browser.
+  return new Response(upstream.body, {
+    status: upstream.status,
+    headers: {
+      ...corsHeaders(),
+      "Content-Type":
+        upstream.headers.get("content-type") || "text/event-stream",
+      "Cache-Control": "no-store"
+    }
+  });
+}
