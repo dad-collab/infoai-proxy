@@ -221,15 +221,21 @@ export default async function handler(req) {
     )
   };
 
-  const callUpstream = (body) =>
-    fetch(UPSTREAM_URL, {
+  // Never let a hung upstream leave the visitor staring at a spinner:
+  // each attempt gets 30 seconds, then the app falls back gracefully.
+  const callUpstream = (body) => {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 30000);
+    return fetch(UPSTREAM_URL, {
       method: "POST",
       headers: {
         "Content-Type": "application/json",
         Authorization: "Bearer " + apiKey
       },
-      body: JSON.stringify(body)
-    });
+      body: JSON.stringify(body),
+      signal: controller.signal
+    }).finally(() => clearTimeout(timer));
+  };
 
   let upstream;
   try {
