@@ -1,7 +1,7 @@
-// infoAI proxy — a tiny serverless function that holds the owner's API key
+// InfoAI proxy — a tiny serverless function that holds the owner's API key
 // on the server, so the key never appears in the public website code.
 //
-// The infoAI web app (https://dad-collab.github.io/my-chatbot/) sends chat
+// The InfoAI web app (https://dad-collab.github.io/my-chatbot/) sends chat
 // requests here. This function adds the secret key from the GEMINI_API_KEY
 // environment variable and forwards the request, streaming the reply back.
 //
@@ -140,7 +140,7 @@ export default async function handler(req) {
     return jsonResponse({ error: "Method not allowed." }, 405);
   }
 
-  // Only the infoAI website may spend the owner's quota from a browser.
+  // Only the InfoAI website may spend the owner's quota from a browser.
   if (req.headers.get("origin") !== ALLOWED_ORIGIN) {
     return jsonResponse({ error: "Forbidden." }, 403);
   }
@@ -196,16 +196,41 @@ export default async function handler(req) {
     )
   };
 
-  let upstream;
-  try {
-    upstream = await fetch(UPSTREAM_URL, {
+  const callUpstream = (body) =>
+    fetch(UPSTREAM_URL, {
       method: "POST",
       headers: {
         "Content-Type": "application/json",
         Authorization: "Bearer " + apiKey
       },
-      body: JSON.stringify(payload)
+      body: JSON.stringify(body)
     });
+
+  let upstream;
+  try {
+    upstream = await callUpstream(payload);
+
+    // The free tier allows only a few requests per minute, so a quick
+    // burst can earn a brief 429 even when the day's quota is fine.
+    // Wait a moment and retry once before giving up, so the visitor
+    // almost never sees the slow fallback wait.
+    if (upstream.status === 429 || upstream.status >= 500) {
+      await upstream.text().catch(() => "");
+      await new Promise((resolve) => setTimeout(resolve, 1200));
+      upstream = await callUpstream(payload);
+    }
+
+    // Free quotas are per model: if this model is still limited, the
+    // lightest tier model usually still has room. Answer with it rather
+    // than failing.
+    if (upstream.status === 429 && payload.model !== "gemini-3.5-flash-lite") {
+      await upstream.text().catch(() => "");
+      upstream = await callUpstream({
+        ...payload,
+        model: "gemini-3.5-flash-lite",
+        reasoning_effort: REASONING_EFFORT["gemini-3.5-flash-lite"]
+      });
+    }
   } catch {
     return jsonResponse(
       { error: "Service unavailable. Try again in a moment." },
