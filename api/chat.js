@@ -23,6 +23,16 @@ const ALLOWED_MODELS = new Set([
   "gemini-4-hydrogen"
 ]);
 
+// How deeply each tier model thinks before answering. The model default
+// is medium thinking, which makes even simple replies take many seconds;
+// lower tiers answer fast, higher tiers think harder on tough questions.
+const REASONING_EFFORT = {
+  "gemini-3.5-flash-lite": "minimal",
+  "gemini-3.6-flash": "low",
+  "gemini-3.8-flash": "medium",
+  "gemini-4-hydrogen": "high"
+};
+
 const MAX_BODY_BYTES = 200000;
 const MAX_OUTPUT_TOKENS = 8192;
 
@@ -157,6 +167,7 @@ export default async function handler(req) {
     model: body.model,
     messages,
     stream: true,
+    reasoning_effort: REASONING_EFFORT[body.model] || "low",
     max_tokens: Math.min(
       typeof body.max_tokens === "number" ? body.max_tokens : MAX_OUTPUT_TOKENS,
       MAX_OUTPUT_TOKENS
